@@ -15,6 +15,8 @@
 
 **评估**：三级判分（OCR → 强力 AI → 人工），见 [EVAL.md](EVAL.md)。
 
+**结果数据**（只读）：[Google Drive](https://drive.google.com/drive/folders/1rzomOtXoSiPpGgGJFaKBCQhTRmcibk8P?usp=sharing)。
+
 ## 共同设置
 
 **模型和精度**：[Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1)（7B 去噪网络 + Qwen3-VL-8B 文本编码器）。只换去噪网络，编码器和 VAE 所有精度共用同一份，所以差别只来自去噪网络的量化。
@@ -45,7 +47,7 @@ bash scripts/setup.sh        # 下载模型 + 编译 stable-diffusion.cpp（固�
 
 **两个生成脚本的共同行为**：自动使用所有显卡，每张卡一个进程，按行分题；每道题依次跑完所有精度和种子再换下一题，中途停下时已出图的题各精度是齐的；已有的图跳过，中断后重跑同一条命令即可；出错不中断，失败的记为 `FAIL`，sd-cli 原始输出存在 `logs/`，跑完打印失败数量和第一个失败。显存不够（OOM）时加 `--vae-tiling`，还不够再加 `--clip-on-cpu`（编码器放到 CPU，会慢一些）。
 
-**结果保存（建议）**：跑完上传到共享的 Google Drive 文件夹（链接单独发），每个任务一个子文件夹，原样上传输出目录（图片、`manifest_g*.tsv`、`logs/`）：
+**结果保存（建议）**：跑完上传到共享的 Google Drive 文件夹（[只读链接](https://drive.google.com/drive/folders/1rzomOtXoSiPpGgGJFaKBCQhTRmcibk8P?usp=sharing)，上传需要编辑权限），每个任务一个子文件夹，原样上传输出目录（图片、`manifest_g*.tsv`、`logs/`）：
 
 ```
 <Drive 文件夹>/
