@@ -17,6 +17,8 @@
 
 **复现报告**：最终判分（GPT-6.2 盲读 + rubric v3）在 `results/`，统计分析和作图脚本在 `analysis/`，步骤见 [eval/README.md](eval/README.md)。平台代码：[vlm_platform](https://github.com/kyle-ward/vlm_platform)。
 
+**生成、OCR、Claude Opus 判分、采样时间和峰值显存**（WANG Yi）：脚本在 `code/`，步骤见 [code/README.md](code/README.md)。
+
 **结果数据**（只读）：[Google Drive](https://drive.google.com/drive/folders/1rzomOtXoSiPpGgGJFaKBCQhTRmcibk8P?usp=sharing)。
 
 ## 共同设置
