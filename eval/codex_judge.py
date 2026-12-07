@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grok_judge as G  # noqa: E402
 
-OUT = os.path.join(G.OUT, "codex")
+OUT = os.path.join(G.WORK, "codex")
 BACKEND = "codex"
 SHEET = 0
 RUB = False
@@ -101,6 +101,66 @@ def prompt_rubric(task, files):
             '[{"file": "...", "signs": [[{"c": "<char>", "g": 0/1/2}, ...], ...], "confidence": 0.0-1.0, "note": "<very short>"}]')
 
 
+# rubric v3：提示词就是 rubric_v3.md 全文，代码只在后面附上题型和本批文件名
+RUBRIC_V3_PATH = os.path.join(G.HERE, "rubric.md")
+V3_KIND = {"1_single_char": "单字图", "2_simple_scene": "场景图", "3_multi_region": "多区域图", "4_full_page": "整页图"}
+V3_PAGE = ("\n\n整页图：按阅读顺序（从上到下，每行从左到右）逐个列出页面上的每个汉字，标点、数字、字母不列；"
+           "乱码或自造的字形也逐个列出（read=\"□\"）。输出格式同场景图：\n"
+           '{"file": "<文件名>", "chars": [{"read": "<字>", "grade": <档>, "note": "<说明>"}, ...], "description": "<整体描述>"}')
+
+
+def prompt_v3(task, files):
+    return (open(RUBRIC_V3_PATH, encoding="utf-8").read().strip() + (V3_PAGE if task == "4_full_page" else "") +
+            f"\n\n本批是{V3_KIND[task]}，图片按下面文件名的顺序附上。\n文件：{' '.join(files)}")
+
+
+def v3_score(rec):
+    """rubric v3 代码判定 → dict。
+    字级：目标字按顺序（difflib）对齐到读出的字，对上且 grade>=1 算宽松写对，grade==2 算严格写对，没对上算错。
+    整图：读出的字数等于目标字数，且每个目标字都写对；多区域另要求招牌从左到右顺序不乱、不重复。"""
+    import difflib
+    a = rec["ai"]
+
+    def chars_of(lst):
+        return [(G.norm(x.get("read")) or "□", x.get("grade") if x.get("grade") in (0, 1, 2) else 0)
+                for x in lst if isinstance(x, dict)]
+
+    def align(t, rc):
+        t = G.norm(t)
+        s = "".join(c for c, _ in rc)
+        gs = [None] * len(t)   # None = 没对上（读成别的字 / 漏字）
+        for i, j, n in difflib.SequenceMatcher(None, t, s, autojunk=False).get_matching_blocks():
+            for k in range(n):
+                gs[i + k] = rc[j + k][1]
+        return gs, len(rc) == len(t)
+
+    if rec["task"] == "1_single_char":
+        groups = [align(rec["target"], chars_of([a]))]
+        order_ok = True
+    elif rec["task"] in ("2_simple_scene", "4_full_page"):
+        groups = [align(rec["target"], chars_of(a.get("chars") or []))]
+        order_ok = True
+    else:
+        signs = [chars_of(s.get("chars") or []) for s in a.get("signs") or [] if isinstance(s, dict)]
+        groups, pos = [], []
+        for t in rec["targets"]:
+            cand = [(sum(g is not None for g in align(t, sg)[0]), -k, k) for k, sg in enumerate(signs)]
+            hit, _, k = max(cand) if cand else (0, 0, None)
+            if hit:
+                pos.append(k)
+                groups.append(align(t, signs[k]))
+            else:
+                groups.append(([None] * len(G.norm(t)), False))
+        order_ok = pos == sorted(pos) and len(set(pos)) == len(pos)
+    gs = [g for grp, _ in groups for g in grp]
+    len_ok = all(ok for _, ok in groups)
+    loose = [g is not None and g >= 1 for g in gs]
+    strict = [g == 2 for g in gs]
+    return {"字档": "|".join("".join("x" if g is None else str(g) for g in grp) for grp, _ in groups),
+            "字宽松": sum(loose) / len(gs), "字严格": sum(strict) / len(gs),
+            "图宽松": int(all(loose) and len_ok and order_ok), "图严格": int(all(strict) and len_ok and order_ok)}
+
+
 def _per_char(target, chars):
     """目标里每个字的档：按 difflib 对齐到读出的字，对上了取 GPT 给的档，漏字 0。"""
     import difflib
@@ -144,7 +204,7 @@ def rubric_score(rec):
     return round(m, 3), "|".join(parts), int(m >= 1 and order_ok)
 
 
-SHEET_DIR = os.path.join(G.OUT, "sheets")
+SHEET_DIR = os.path.join(G.WORK, "sheets")
 
 
 def make_sheet(task, files, cell=300, cols=5):
@@ -205,6 +265,35 @@ def call_agy(model, cwd, pr, tries=3):
             time.sleep(10)
 
 
+API_KEY_FILE = os.environ.get("OPENAI_KEY_FILE", "")
+
+
+def call_api(model, effort, cwd, files, pr, tries=3):
+    """直接调 OpenAI Responses API（Codex 额度用完时补跑用）：同一模型、同一提示词、同一 effort，图片按顺序附上。"""
+    import base64, urllib.request, urllib.error
+    key = open(API_KEY_FILE, encoding="utf-8").read().strip()
+    content = [{"type": "input_text", "text": pr}]
+    for f in files:
+        b = base64.b64encode(open(os.path.join(cwd, f), "rb").read()).decode()
+        content.append({"type": "input_image", "image_url": f"data:image/png;base64,{b}", "detail": "original"})
+    body = json.dumps({"model": model, "reasoning": {"effort": effort}, "input": [{"role": "user", "content": content}]}).encode()
+    for k in range(tries):
+        t0 = time.time()
+        try:
+            req = urllib.request.Request("https://api.openai.com/v1/responses", data=body,
+                                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+            d = json.loads(urllib.request.urlopen(req, timeout=1800).read())
+            txt = "".join(c.get("text", "") for o in d.get("output", []) if o.get("type") == "message" for c in o.get("content", []))
+            arr = json.loads(txt[txt.find("["): txt.rfind("]") + 1])
+            return arr, {"sec": round(time.time() - t0), "usage": d.get("usage"), "via": "openai-api"}
+        except Exception as e:
+            msg = e.read().decode()[:400] if isinstance(e, urllib.error.HTTPError) else ""
+            err = f"{e!r} {msg}"
+            if k == tries - 1:
+                return None, {"sec": round(time.time() - t0), "error": err}
+            time.sleep(10)
+
+
 def call(model, effort, cwd, files, pr, tries=3):
     for k in range(tries):
         t0 = time.time()
@@ -248,7 +337,7 @@ def call(model, effort, cwd, files, pr, tries=3):
 def run(par, model, effort, limit, files=None, out_name="stage1.jsonl"):
     keep = [l.strip() for l in open(files or os.path.join(OUT, "sample.txt"), encoding="utf-8") if l.strip()]
     keep = set(keep)
-    its = [it for it in G.items() if it["file"] in keep]
+    its = [it for it in G.items() + G.items_unsent(("1_single_char", "2_simple_scene", "3_multi_region")) + G.items_page() if it["file"] in keep]
     path = os.path.join(OUT, out_name)
     done = set()
     if os.path.exists(path):
@@ -262,6 +351,9 @@ def run(par, model, effort, limit, files=None, out_name="stage1.jsonl"):
             bs = SHEET
         ts = [it for it in its if it["task"] == task]
         batches += [(task, ts[i:i + bs]) for i in range(0, len(ts), bs)]
+    # 上次出错的图先跑（按"批里有没有出错过的图"排序，同类保持原顺序）
+    failed = {json.loads(l)["file"] for l in open(path, encoding="utf-8") if '"error"' in l} if os.path.exists(path) else set()
+    batches.sort(key=lambda tb: not any(it["file"] in failed for it in tb[1]))
     print(f"{BACKEND}：{len(its)} 张待判，{len(batches)} 次调用，{par} 路并行，模型 {model}（effort {effort}）", flush=True)
     t0, n = time.time(), [0]
 
@@ -277,10 +369,14 @@ def run(par, model, effort, limit, files=None, out_name="stage1.jsonl"):
             meta["sheet"] = name
             arr = [{**o, "file": files[int(o["cell"]) - 1]} for o in (arr or [])
                    if isinstance(o, dict) and str(o.get("cell", "")).isdigit() and 1 <= int(o["cell"]) <= len(files)]
+        elif BACKEND == "api":
+            pf = prompt_v3 if RUB == "v3" else prompt_rubric if RUB else prompt
+            arr, meta = call_api(model, effort, os.path.join(G.RES, task), files, pf(task, files))
         elif BACKEND == "agy":
             arr, meta = call_agy(model, os.path.join(G.RES, task), prompt_files(task, files))
         else:
-            arr, meta = call(model, effort, os.path.join(G.RES, task), files, (prompt_rubric if RUB else prompt)(task, files))
+            pf = prompt_v3 if RUB == "v3" else prompt_rubric if RUB else prompt
+            arr, meta = call(model, effort, os.path.join(G.RES, task), files, pf(task, files))
         by = {o.get("file"): o for o in (arr or []) if isinstance(o, dict)}
         with lock:
             with open(path, "a", encoding="utf-8") as f:
@@ -328,13 +424,14 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--files", default=None, help="只判这个清单（默认 codex/sample.txt）")
     ap.add_argument("--out_name", default="stage1.jsonl")
-    ap.add_argument("--backend", default="codex", choices=["codex", "agy"], help="agy = Gemini（Antigravity CLI）")
+    ap.add_argument("--backend", default="codex", choices=["codex", "agy", "api"], help="agy = Gemini（Antigravity CLI）；api = 直接调 OpenAI API（key 文件见 OPENAI_KEY_FILE）")
     ap.add_argument("--out_dir", default=None, help="结果目录（默认 codex/；Gemini 建议 gemini/）")
     ap.add_argument("--rubric", action="store_true", help="用 rubric.md 的逐字三档提示词")
+    ap.add_argument("--rubric_v3", action="store_true", help="用 rubric_v3.md 的中文逐字三档提示词")
     ap.add_argument("--sheet", type=int, default=0, help="单字题拼图：每张拼图放 N 个字（0 = 不拼，逐张读文件）")
     a = ap.parse_args()
     global OUT, BACKEND, SHEET, RUB
-    RUB = a.rubric
+    RUB = "v3" if a.rubric_v3 else a.rubric
     BACKEND = a.backend
     SHEET = a.sheet
     if a.out_dir:

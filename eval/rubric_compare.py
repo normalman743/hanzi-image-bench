@@ -11,8 +11,8 @@ import grok_judge as G  # noqa: E402
 import codex_judge as C  # noqa: E402
 
 HUMAN = os.environ.get("HB_HUMAN", os.path.expanduser("~/Downloads/review_gpt40.csv"))
-NEW = os.environ.get("HB_RUBRIC", os.path.join(G.OUT, "rubric_test", "gpt_rubric.jsonl"))
-OLD = os.environ.get("HB_OLD", os.path.join(G.OUT, "codex", "stage1.jsonl"))
+NEW = os.environ.get("HB_RUBRIC", os.path.join(G.WORK, "rubric_test", "gpt_rubric.jsonl"))
+OLD = os.environ.get("HB_OLD", os.path.join(G.WORK, "codex", "stage1.jsonl"))
 
 
 def old_grade(rec):

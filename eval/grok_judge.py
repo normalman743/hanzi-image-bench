@@ -15,6 +15,7 @@ import csv
 import glob
 import json
 import os
+import random
 import re
 import subprocess
 import threading
@@ -24,23 +25,18 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-
-
-def need(name):
-    v = os.environ.get(name)
-    if not v:
-        raise SystemExit(f"请设置环境变量 {name}（见 eval/README.md）")
-    return v
-
-
-# 路径用环境变量给：HB_RES = 含 1_single_char/ 2_simple_scene/ 3_multi_region/ 的结果目录；
-# HB_T1DIR = 7_ocr_scores 目录（第 1 级 OCR 结果）；HB_REPO = 本仓库根目录；HB_OUT = 结果输出目录（默认 eval/out）
-RES = need("HB_RES")
-T1DIR = need("HB_T1DIR")
+# 路径（环境变量，见 eval/README.md）：
+#   HB_RES   生成的图片，含 1_single_char/ 2_simple_scene/ 3_multi_region/ 4_full_page/（Drive 上的结构）；只有判分和例图需要
+#   HB_T1DIR OCR 打分结果（score_<任务>.tsv），默认仓库里的 results/ocr_scores
+#   HB_WORK  判分结果目录（codex_v3/、opus/、grok/ …），默认仓库里的 results/
+#   HB_REPO  本仓库根目录；HB_OUT = Grok 结果输出目录
 REPO = os.environ.get("HB_REPO", os.path.dirname(HERE))
-OUT = os.environ.get("HB_OUT", os.path.join(HERE, "out"))
+WORK = os.environ.get("HB_WORK", os.path.join(REPO, "results"))
+RES = os.environ.get("HB_RES", os.path.join(REPO, "hb"))
+T1DIR = os.environ.get("HB_T1DIR", os.path.join(WORK, "ocr_scores"))
+OUT = os.environ.get("HB_OUT", os.path.join(WORK, "grok"))
 MODEL = {"stage1": "grok-4.7-medium", "high": "grok-4.7-high", "stage2": "grok-4.7-medium"}
-BATCH = {"1_single_char": 10, "2_simple_scene": 5, "3_multi_region": 5}
+BATCH = {"1_single_char": 10, "2_simple_scene": 5, "3_multi_region": 5, "4_full_page": 2}
 lock = threading.Lock()
 AI_CONF = 0.8   # Grok 自报的把握分数低于这个就算"没把握"
 
@@ -85,6 +81,37 @@ def items():
     return out
 
 
+def items_unsent(tasks=("1_single_char",)):
+    """没送 AI 的图（OCR 直接判对的那些）：格式同 items()。默认只要单字"""
+    sent = {it["file"] for it in items()}
+
+    def rd(n):
+        return list(csv.DictReader(open(f"{T1DIR}/score_{n}.tsv", encoding="utf-8"), delimiter="\t"))
+    out = []
+    if "1_single_char" in tasks:
+        out += [{"task": "1_single_char", "file": r["file"], "target": r["字"], "ocr_ok": int(r["写对"]), "why": "未送AI"}
+                for r in rd("1_single_char") if r["file"] not in sent]
+    if "2_simple_scene" in tasks:
+        out += [{"task": "2_simple_scene", "file": r["file"], "target": r["目标"], "ocr_ok": int(r["逐字正确"]), "why": "未送AI"}
+                for r in rd("2_simple_scene") if r["file"] not in sent]
+    if "3_multi_region" in tasks:
+        bank = {r["题号"]: r for r in csv.DictReader(open(f"{REPO}/data/multi-region-text/eval.csv", encoding="utf-8-sig"))}
+        for r in rd("3_multi_region"):
+            if r["file"] not in sent:
+                regs = sorted(json.loads(bank[r["题号"]]["区域标注"]), key=lambda x: x["位置"])
+                out.append({"task": "3_multi_region", "file": r["file"], "targets": [x["目标文字"] for x in regs],
+                            "ocr_ok": int(r["全对且位置对"]), "why": "未送AI"})
+    return out
+
+
+def items_page():
+    """任务 4 整页：全部图。target = 目标正文里的汉字（去掉标点、数字、字母）"""
+    bank = {r["题号"]: r for r in csv.DictReader(open(f"{REPO}/data/full-page-text/eval.csv", encoding="utf-8-sig"))}
+    han = lambda t: "".join(c for c in t if "\u3400" <= c <= "\u9fff" or "\U00020000" <= c <= "\U0003134f")
+    return [{"task": "4_full_page", "file": r["file"], "target": han(bank[r["题号"]]["目标正文"]), "ocr_ok": 0, "why": "整页"}
+            for r in csv.DictReader(open(f"{T1DIR}/score_4_full_page.tsv", encoding="utf-8"), delimiter="\t")]
+
+
 def prompt_stage1(task, files):
     fl = " ".join(files)
     if task == "1_single_char":
@@ -117,7 +144,7 @@ def prompt_stage2(task, batch):
             '"confidence": <0.0-1.0, how sure you are about this judgment>, "note": "<very short>"}]')
 
 
-def call(model, cwd, prompt, tries=3):
+def call(model, cwd, prompt, tries=5):
     for k in range(tries):
         t0 = time.time()
         p = subprocess.run(["cursor-agent", "-p", "--trust", "--mode", "ask", "--model", model, "--output-format", "json",
@@ -131,7 +158,7 @@ def call(model, cwd, prompt, tries=3):
             err = f"{e!r} | stdout={p.stdout[-300:]!r} | stderr={p.stderr[-300:]!r}"
             if k == tries - 1:
                 return None, {"sec": round(time.time() - t0), "error": err}
-            time.sleep(10)
+            time.sleep(random.uniform(10, 40))   # 随机等，避免高并发时一起重试
 
 
 def run_stage(stage, todo, par):
@@ -147,8 +174,15 @@ def run_stage(stage, todo, par):
     print(f"{stage}：{len(todo)} 张待判，{len(batches)} 次调用，{par} 路并行，模型 {MODEL[stage]}", flush=True)
     t0, n = time.time(), [0]
 
+    started = [0]
+
     def one(tb):
         task, batch = tb
+        with lock:
+            k = started[0]
+            started[0] += 1
+        if k < par:
+            time.sleep(k * 2)   # 第一轮错开启动：同时启动太多 cursor-agent 会拿不到模型列表
         files = [it["file"] for it in batch]
         pr = prompt_stage2(task, batch) if stage == "stage2" else prompt_stage1(task, files)
         arr, meta = call(MODEL[stage], os.path.join(RES, task), pr)
@@ -205,11 +239,12 @@ def main():
     ap.add_argument("--par", type=int, default=6)
     ap.add_argument("--limit", type=int, default=0, help="只判前 N 张（试跑用）")
     ap.add_argument("--shard", default="0/1", help="k/n：只判按文件名固定分到第 k 份（共 n 份）的图，例如 0/2、1/2")
+    ap.add_argument("--unsent", action="store_true", help="改判没送 AI 的单字图（建议配合 HB_OUT 换输出目录）")
     ap.add_argument("--files", default=None, help="只判这个清单里的图（每行一个文件名），例如 grok/shard_teammate.txt")
     a = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
     k, n = (int(x) for x in a.shard.split("/"))
-    its = items()
+    its = items_unsent() if a.unsent else items()
     if a.cmd in ("stage1", "high", "stage2") and n > 1:
         its = [it for it in its if zlib.crc32(it["file"].encode()) % n == k]
         print(f"分片 {k}/{n}：{len(its)} 张", flush=True)
